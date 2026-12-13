@@ -1,0 +1,190 @@
+"use client";
+
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import type { User } from "@supabase/supabase-js";
+import { addDays, Court, formatDate, formatTime, isOnDay, localDateTime, Reservation, weekStart } from "@/lib/schedule";
+import { getSupabase } from "@/lib/supabase";
+
+type Arena = { id: string; name: string; accepts_outside_hours: boolean };
+type HoursRow = { weekday: number; opens_at: string | null; closes_at: string | null; is_open: boolean };
+type ReservationDraft = { id?: string; court_id: string; date: string; starts: string; ends: string; customer_name: string; customer_phone: string };
+
+const weekdayLabels = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"];
+const weekdayShort = ["SEG", "TER", "QUA", "QUI", "SEX", "SÁB", "DOM"];
+const brl = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
+
+function dateField(date: Date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export default function Home() {
+  const supabase = useMemo(() => getSupabase(), []);
+  const [user, setUser] = useState<User | null>(null);
+  const [arena, setArena] = useState<Arena | null>(null);
+  const [courts, setCourts] = useState<Court[]>([]);
+  const [hours, setHours] = useState<HoursRow[]>([]);
+  const [reservations, setReservations] = useState<Reservation[]>([]);
+  const [anchor, setAnchor] = useState<Date | null>(null);
+  const [todayKey, setTodayKey] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [modal, setModal] = useState<ReservationDraft | null>(null);
+  const [authMode, setAuthMode] = useState<"signup" | "login">("signup");
+  const [setup, setSetup] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const today = new Date();
+      setAnchor(weekStart(today));
+      setTodayKey(dateField(today));
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const load = useCallback(async (currentUser: User) => {
+    if (!supabase) return;
+    setLoading(true);
+    const { data: profile, error: profileError } = await supabase.from("profiles").select("arena_id").eq("id", currentUser.id).single();
+    if (profileError || !profile?.arena_id) {
+      setMessage("Não encontramos uma arena associada a esta conta. Saia e cadastre a arena novamente.");
+      setLoading(false);
+      return;
+    }
+    const [arenaResult, courtsResult, hoursResult] = await Promise.all([
+      supabase.from("arenas").select("id,name,accepts_outside_hours").eq("id", profile.arena_id).single(),
+      supabase.from("courts").select("id,name,hourly_rate").eq("arena_id", profile.arena_id).order("name"),
+      supabase.from("operating_hours").select("weekday,opens_at,closes_at,is_open").eq("arena_id", profile.arena_id).order("weekday"),
+    ]);
+    if (arenaResult.error || courtsResult.error || hoursResult.error) {
+      setMessage("Não foi possível carregar os dados da arena. Confira as variáveis do Supabase e tente novamente.");
+      setLoading(false);
+      return;
+    }
+    setArena(arenaResult.data as Arena);
+    setCourts((courtsResult.data ?? []) as Court[]);
+    setHours((hoursResult.data ?? []) as HoursRow[]);
+    setSetup(!courtsResult.data?.length);
+    setLoading(false);
+  }, [supabase]);
+
+  useEffect(() => {
+    const initialize = async () => {
+      if (!supabase) { setLoading(false); return; }
+      const { data } = await supabase.auth.getUser();
+      setUser(data.user);
+      if (data.user) void load(data.user);
+      else setLoading(false);
+    };
+    void initialize();
+    if (!supabase) return;
+    const { data: auth } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+      if (session?.user) void load(session.user);
+      else { setArena(null); setLoading(false); }
+    });
+    return () => auth.subscription.unsubscribe();
+  }, [supabase, load]);
+
+  const fetchReservations = useCallback(async () => {
+    if (!supabase || !user || !courts.length || !anchor) { setReservations([]); return; }
+    const from = anchor.toISOString();
+    const until = addDays(anchor, 7).toISOString();
+    const { data, error } = await supabase.from("reservations").select("id,court_id,starts_at,ends_at,customer_name,customer_phone,status").lt("starts_at", until).gt("ends_at", from).eq("status", "confirmed").order("starts_at");
+    if (error) setMessage("Não foi possível carregar as reservas desta semana.");
+    else setReservations((data ?? []) as Reservation[]);
+  }, [supabase, user, courts, anchor]);
+
+  useEffect(() => { Promise.resolve().then(fetchReservations); }, [fetchReservations]);
+
+  async function handleAuth(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase) return;
+    setBusy(true); setMessage("");
+    const data = new FormData(event.currentTarget);
+    const email = String(data.get("email"));
+    const password = String(data.get("password"));
+    const result = authMode === "signup"
+      ? await supabase.auth.signUp({ email, password, options: { data: { arena_name: String(data.get("arena")), accepts_outside_hours: data.get("outside") === "yes" } } })
+      : await supabase.auth.signInWithPassword({ email, password });
+    if (result.error) setMessage(result.error.message);
+    else if (authMode === "signup" && !result.data.session) setMessage("Conta criada. Confirme seu e-mail para entrar e concluir a configuração da arena.");
+    else setMessage(authMode === "signup" ? "Conta criada. Agora configure suas quadras e horários." : "Bem-vinda de volta.");
+    setBusy(false);
+  }
+
+  async function handleSetup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !arena) return;
+    setBusy(true); setMessage("");
+    const data = new FormData(event.currentTarget);
+    const configuredCourts: Court[] = [];
+    for (const [index, key] of ["court1", "court2", "court3"].entries()) {
+      const name = String(data.get(key) ?? "").trim();
+      if (!name) continue;
+      const hourly_rate = Number(data.get(`rate-${index + 1}`)) || 0;
+      const existing = courts[index];
+      const result = existing
+        ? await supabase.from("courts").update({ name, hourly_rate }).eq("id", existing.id).select("id,name,hourly_rate").single()
+        : await supabase.from("courts").insert({ arena_id: arena.id, name, hourly_rate }).select("id,name,hourly_rate").single();
+      if (result.error) { setMessage("Não foi possível salvar as quadras. Verifique nomes repetidos e valores informados."); setBusy(false); return; }
+      configuredCourts.push(result.data as Court);
+    }
+    if (!configuredCourts.length) { setMessage("Cadastre pelo menos uma quadra."); setBusy(false); return; }
+    const schedules = weekdayLabels.map((_, weekday) => {
+      const isOpen = data.get(`open-${weekday}`) === "on";
+      return { arena_id: arena.id, weekday, is_open: isOpen, opens_at: isOpen ? String(data.get(`start-${weekday}`)) : null, closes_at: isOpen ? String(data.get(`end-${weekday}`)) : null };
+    });
+    const saved = await supabase.from("operating_hours").upsert(schedules, { onConflict: "arena_id,weekday" });
+    if (saved.error) { setMessage("Não foi possível salvar os horários. Revise os períodos informados."); setBusy(false); return; }
+    setCourts(configuredCourts); setHours(schedules); setSetup(false); setMessage("Configuração salva. A agenda da sua arena está pronta."); setBusy(false);
+  }
+
+  async function saveReservation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !arena || !modal) return;
+    setBusy(true); setMessage("");
+    const data = new FormData(event.currentTarget);
+    const startsAt = localDateTime(new Date(`${data.get("date")}T12:00:00`), String(data.get("start")));
+    const endsAt = localDateTime(new Date(`${data.get("date")}T12:00:00`), String(data.get("end")));
+    const payload = { court_id: String(data.get("court")), arena_id: arena.id, starts_at: startsAt, ends_at: endsAt, customer_name: String(data.get("name")).trim(), customer_phone: String(data.get("phone")).trim() };
+    if (new Date(endsAt) <= new Date(startsAt)) { setMessage("O horário final deve ser depois do horário inicial, no mesmo dia."); setBusy(false); return; }
+    const result = modal.id
+      ? await supabase.from("reservations").update(payload).eq("id", modal.id)
+      : await supabase.from("reservations").insert(payload);
+    if (result.error) setMessage(result.error.code === "23P01" ? "Já existe uma reserva nesse horário para esta quadra." : result.error.code === "P0001" ? result.error.message : "Não foi possível salvar. Confira o horário e tente novamente.");
+    else { setModal(null); setMessage("Reserva salva."); await fetchReservations(); }
+    setBusy(false);
+  }
+
+  async function cancelReservation(id: string) {
+    if (!supabase || !window.confirm("Cancelar esta reserva e liberar o horário?")) return;
+    const { error } = await supabase.from("reservations").update({ status: "cancelled" }).eq("id", id);
+    if (error) setMessage("Não foi possível cancelar esta reserva."); else { setMessage("Reserva cancelada. O horário foi liberado."); await fetchReservations(); }
+  }
+
+  if (!supabase) return <main className="config-screen"><div className="config-card"><span className="brand-mark">AQ</span><p className="eyebrow">ARENA QUADRAS</p><h1>Organize sua arena em um só lugar.</h1><p>Adicione as variáveis <code>NEXT_PUBLIC_SUPABASE_URL</code> e <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> para conectar o banco da aplicação.</p><p className="muted">As instruções de configuração estão no README.</p></div></main>;
+
+  if (!user) return <main className="config-screen"><div className="config-card"><span className="brand-mark">AQ</span><p className="eyebrow">ARENA QUADRAS</p><h1>{authMode === "signup" ? "Sua arena, com a agenda em dia." : "Acesse sua arena."}</h1><p className="muted">Gestão simples de quadras, horários e reservas para a equipe da arena.</p><form className="form-stack" onSubmit={handleAuth}>
+    {authMode === "signup" && <><label>Nome da arena<input name="arena" required placeholder="Arena da Praia" /></label><label>Reservas fora do horário regular<select name="outside" defaultValue="" required><option value="" disabled>Escolha uma opção</option><option value="no">Não aceitar</option><option value="yes">Aceitar quando a quadra estiver livre</option></select></label></>}
+    <label>E-mail<input name="email" type="email" required autoComplete="email" placeholder="voce@arena.com.br" /></label><label>Senha<input name="password" type="password" required minLength={8} autoComplete={authMode === "signup" ? "new-password" : "current-password"} placeholder="No mínimo 8 caracteres" /></label><button className="primary-button" disabled={busy}>{busy ? "Aguarde…" : authMode === "signup" ? "Criar conta e cadastrar arena" : "Entrar"}</button>
+    </form><button className="text-button" onClick={() => { setAuthMode(authMode === "signup" ? "login" : "signup"); setMessage(""); }}>{authMode === "signup" ? "Já tem uma conta? Entrar" : "Ainda não tem conta? Cadastrar arena"}</button>{message && <p className="notice">{message}</p>}<p className="fine-print">Para arenas independentes com até três quadras.</p></div></main>;
+
+  if (loading || !anchor) return <main className="loading-screen"><span className="brand-mark">AQ</span><p>Carregando sua arena…</p></main>;
+
+  if (setup) return <main className="config-screen"><div className="setup-card"><p className="eyebrow">CONFIGURAÇÃO DA ARENA</p><h1>{courts.length ? "Quadras e horários" : "Configure quadras e horários"}</h1><p className="muted">{arena?.name}. Adicione de uma a três quadras, ajuste cada preço por hora e defina os períodos regulares.</p><form onSubmit={handleSetup}><div className="setup-columns"><section><h2>Quadras e preço</h2>{[1, 2, 3].map((number) => <div className="court-fields" key={number}><label>Quadra {number}{number === 1 && <span className="required-dot"> · obrigatória</span>}<input name={`court${number}`} required={number === 1} defaultValue={courts[number - 1]?.name} placeholder={`Ex.: Areia ${number}`} /></label><label>Preço por hora (R$)<input name={`rate-${number}`} type="number" min="0" step="0.01" defaultValue={courts[number - 1]?.hourly_rate ?? 0} /></label></div>)}</section><section><h2>Horários regulares</h2><div className="hours-list">{weekdayLabels.map((day, weekday) => { const saved = hours.find((item) => item.weekday === weekday); return <div className="hours-row" key={day}><label className="day-toggle"><input type="checkbox" name={`open-${weekday}`} defaultChecked={saved?.is_open ?? weekday < 6} /><span>{day}</span></label><input aria-label={`${day} abre`} name={`start-${weekday}`} type="time" defaultValue={saved?.opens_at?.slice(0, 5) ?? "08:00"} /><span>às</span><input aria-label={`${day} fecha`} name={`end-${weekday}`} type="time" defaultValue={saved?.closes_at?.slice(0, 5) ?? "22:00"} /></div>; })}</div></section></div><button className="primary-button" disabled={busy}>{busy ? "Salvando…" : courts.length ? "Salvar configurações" : "Salvar e abrir agenda"}</button>{courts.length > 0 && <button type="button" className="text-button" onClick={() => setSetup(false)}>Voltar à agenda</button>}</form>{message && <p className="notice">{message}</p>}</div></main>;
+
+  return <main className="app-shell"><aside className="sidebar"><a className="brand" href="#inicio"><span className="brand-mark">AQ</span><span><strong>arena</strong><small>GESTÃO DE QUADRAS</small></span></a><div className="sidebar-label">MENU</div><a className="nav-item active" href="#agenda"><span>▦</span> Agenda</a><a className="nav-item" href="#configuracao"><span>⚙</span> Configurações</a><div className="sidebar-bottom"><div className="arena-avatar">{arena?.name.slice(0, 1).toUpperCase()}</div><div className="arena-meta"><strong>{arena?.name}</strong><small>{user.email}</small></div><button className="signout" title="Sair" onClick={() => supabase.auth.signOut()}>↗</button></div></aside><section className="workspace" id="agenda"><header className="topbar"><div><p className="eyebrow">GESTÃO DA ARENA</p><h1>{arena?.name}</h1></div><button className="primary-button compact" onClick={() => setModal({ court_id: courts[0]?.id ?? "", date: dateField(new Date()), starts: "18:00", ends: "19:00", customer_name: "", customer_phone: "" })}>＋ Nova reserva</button></header>
+    {message && <div className="toast" role="status"><span>{message}</span><button aria-label="Fechar aviso" onClick={() => setMessage("")}>×</button></div>}
+    <div className="summary-row"><div className="summary-card"><span>QUADRAS</span><strong>{courts.length}</strong><small>ativas na arena</small></div><div className="summary-card"><span>RESERVAS DA SEMANA</span><strong>{reservations.length}</strong><small>horários confirmados</small></div><div className="summary-card"><span>FORA DO HORÁRIO</span><strong className="summary-text">{arena?.accepts_outside_hours ? "Permitido" : "Não permitido"}</strong><small>preferência da arena</small></div></div>
+    <div className="calendar-toolbar"><div><h2>Agenda semanal</h2><p>{formatDate(anchor, { day: "numeric", month: "long" })} – {formatDate(addDays(anchor, 6), { day: "numeric", month: "long", year: "numeric" })}</p></div><div className="calendar-actions"><button aria-label="Semana anterior" onClick={() => setAnchor(addDays(anchor, -7))}>‹</button><button className="today-button" onClick={() => setAnchor(weekStart(new Date()))}>Hoje</button><button aria-label="Próxima semana" onClick={() => setAnchor(addDays(anchor, 7))}>›</button></div></div>
+    <div className="calendar-wrap"><div className="calendar-grid"><div className="corner-cell">QUADRA</div>{weekdayLabels.map((day, index) => { const date = addDays(anchor, index); return <div className={`day-heading ${dateField(date) === todayKey ? "is-today" : ""}`} key={day}><span>{weekdayShort[index]}</span><strong>{formatDate(date, { day: "numeric" })}</strong></div>; })}
+      {courts.map((court) => <div className="court-row" key={court.id}><div className="court-name"><strong>{court.name}</strong><small>{brl.format(court.hourly_rate)}/hora</small></div>{weekdayLabels.map((_, index) => { const date = addDays(anchor, index); const weekday = date.getDay() === 0 ? 6 : date.getDay() - 1; const hoursForDay = hours.find((item) => item.weekday === weekday); const dayReservations = reservations.filter((reservation) => reservation.court_id === court.id && isOnDay(reservation, date)); return <div className={`day-cell ${hoursForDay?.is_open ? "open-day" : "closed-day"}`} key={index}>{hoursForDay?.is_open && <div className="open-label">{hoursForDay.opens_at?.slice(0, 5)} – {hoursForDay.closes_at?.slice(0, 5)}</div>}{dayReservations.map((reservation) => <button className="reservation-card" key={reservation.id} onClick={() => setModal({ id: reservation.id, court_id: reservation.court_id, date: dateField(new Date(reservation.starts_at)), starts: new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(reservation.starts_at)), ends: new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(reservation.ends_at)), customer_name: reservation.customer_name, customer_phone: reservation.customer_phone })}><strong>{formatTime(reservation.starts_at)} · {reservation.customer_name}</strong><span>{formatTime(reservation.ends_at)} · {reservation.customer_phone}</span></button>)}<button className="add-slot" aria-label={`Nova reserva em ${court.name}, ${formatDate(date)}`} onClick={() => setModal({ court_id: court.id, date: dateField(date), starts: "18:00", ends: "19:00", customer_name: "", customer_phone: "" })}>+</button></div>; })}</div>)}
+    </div></div>
+    <footer className="workspace-footer"><span>Preços e horários configurados pela equipe da arena.</span><a href="#configuracao" onClick={(event) => { event.preventDefault(); setSetup(true); }}>Editar configuração</a></footer>
+    {modal && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null); }}><section className="reservation-modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading"><button className="modal-close" onClick={() => setModal(null)} aria-label="Fechar">×</button><p className="eyebrow">AGENDA DA ARENA</p><h2 id="modal-heading">{modal.id ? "Editar reserva" : "Nova reserva"}</h2><p className="muted">Informe os dados do cliente e escolha o horário.</p><form className="form-stack" onSubmit={saveReservation}><label>Quadra<select name="court" defaultValue={modal.court_id}>{courts.map((court) => <option key={court.id} value={court.id}>{court.name}</option>)}</select></label><label>Data<input name="date" type="date" required defaultValue={modal.date} /></label><div className="time-fields"><label>Início<input name="start" type="time" required defaultValue={modal.starts} /></label><label>Fim<input name="end" type="time" required defaultValue={modal.ends} /></label></div><label>Nome do cliente<input name="name" required defaultValue={modal.customer_name} placeholder="Nome completo" /></label><label>Telefone do cliente<input name="phone" type="tel" required defaultValue={modal.customer_phone} placeholder="(00) 00000-0000" /></label><button className="primary-button" disabled={busy}>{busy ? "Salvando…" : modal.id ? "Salvar alterações" : "Criar reserva"}</button></form>{modal.id && <button className="cancel-button" onClick={() => { const id = modal.id!; setModal(null); void cancelReservation(id); }}>Cancelar reserva</button>}{message && <p className="notice">{message}</p>}</section></div>}
+  </section></main>;
+}
